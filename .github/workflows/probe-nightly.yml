@@ -1,0 +1,141 @@
+name: probe-nightly
+
+# Builds and publishes native images from the tip of main as nightly Docker tags.
+# Runs every night at 23:00 America/Chicago (04:00 UTC in CDT, 05:00 UTC in CST).
+# GitHub may delay scheduled runs on low-activity repositories; observed delays on this
+# org have reached several hours. The schedule is a target, not a guarantee.
+# Can also be triggered manually.
+#
+# Published tags:
+#   Native:  floci/floci-oci:nightly   floci/floci-oci:nightly-mmddyyyy
+#   Compat:  floci/floci-oci:nightly-compat   floci/floci-oci:nightly-mmddyyyy-compat
+#
+# Required secrets: DOCKERHUB_USERNAME, DOCKERHUB_TOKEN
+
+on:
+  push:
+    branches: [probe-nightly]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ── Compute nightly version (CT date) ────────────────────────────────────
+  prepare:
+    name: Prepare nightly version
+    runs-on: ubuntu-latest
+    if: github.event_name != 'schedule' || !github.event.repository.fork
+    outputs:
+      version: ${{ steps.date.outputs.version }}
+
+    steps:
+      - name: Set date version (CT)
+        id: date
+        run: echo "version=$(TZ='America/Chicago' date +'%m%d%Y')" >> "$GITHUB_OUTPUT"
+
+  # ── Build native artifact: amd64 ─────────────────────────────────────────
+  build-native-amd64:
+    name: Build native artifact (amd64)
+    needs: prepare
+    # Pinned, like the arm64 jobs. Built on ubuntu-26.04 the binary asks glibc for x86-64-v3
+    # whatever -march says, and no longer starts on x86-64-v2 CPUs.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: main
+
+      - uses: graalvm/setup-graalvm@60e76998d25690099182b796e99b8804da582d90 # v1
+        with:
+          java-version: '25'
+          distribution: 'mandrel'
+          # no `cache: maven` - it could never hit here. Its restore hashes the pristine
+          # pom.xml, but its post-job save runs *after* `versions:set` below has rewritten
+          # that pom, so the two keys never match. The nightly version embeds the date, so
+          # the save key changed every night: it wrote hundreds of MB per job per night
+          # under a key nothing would ever read.
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      # Restore-only, keyed identically to ci.yml. This job checks out `ref: main`, so the
+      # pristine pom hashed here matches the one ci.yml hashed. Restoring BEFORE
+      # `versions:set` is load-bearing: after it, the pom hash no longer matches.
+      - uses: actions/cache/restore@v6.1.0
+        with:
+          path: ~/.m2/repository
+          key: maven-${{ runner.os }}-${{ hashFiles('pom.xml') }}
+          restore-keys: maven-${{ runner.os }}-
+
+      - name: Set nightly version
+        run: mvn versions:set -DnewVersion="nightly-${{ needs.prepare.outputs.version }}" -DgenerateBackupPoms=false -q
+
+      - name: Build native executable
+        run: mvn clean package -Dnative -DskipTests -B -Dquarkus.native.additional-build-args-append="-march=x86-64-v2"
+
+      - name: Check the x86-64 ISA level of the binary
+        # The image must run on x86-64-v2 CPUs. The runner's CPU has v3, so starting the binary
+        # here proves nothing; the script reads the ISA level the binary asks glibc for.
+        run: bash .github/ci/check-isa-level.sh "$(ls target/*-runner)"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: native-amd64
+          path: |
+            target/*-runner
+            target/*.properties
+            target/*.so
+          if-no-files-found: warn
+          retention-days: 1
+
+  # ── Build native artifact: arm64 ─────────────────────────────────────────
+  build-native-arm64:
+    name: Build native artifact (arm64)
+    needs: prepare
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: main
+
+      - uses: graalvm/setup-graalvm@60e76998d25690099182b796e99b8804da582d90 # v1
+        with:
+          java-version: '25'
+          distribution: 'mandrel'
+          # no `cache: maven` - it could never hit here. Its restore hashes the pristine
+          # pom.xml, but its post-job save runs *after* `versions:set` below has rewritten
+          # that pom, so the two keys never match. The nightly version embeds the date, so
+          # the save key changed every night: it wrote hundreds of MB per job per night
+          # under a key nothing would ever read.
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      # Restore-only, keyed identically to ci.yml. This job checks out `ref: main`, so the
+      # pristine pom hashed here matches the one ci.yml hashed. Restoring BEFORE
+      # `versions:set` is load-bearing: after it, the pom hash no longer matches.
+      - uses: actions/cache/restore@v6.1.0
+        with:
+          path: ~/.m2/repository
+          key: maven-${{ runner.os }}-${{ hashFiles('pom.xml') }}
+          restore-keys: maven-${{ runner.os }}-
+
+      - name: Set nightly version
+        run: mvn versions:set -DnewVersion="nightly-${{ needs.prepare.outputs.version }}" -DgenerateBackupPoms=false -q
+
+      - name: Build native executable
+        run: mvn clean package -Dnative -DskipTests -B
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: native-arm64
+          path: |
+            target/*-runner
+            target/*.properties
+            target/*.so
+          if-no-files-found: warn
+          retention-days: 1
