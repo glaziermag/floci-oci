@@ -16,6 +16,9 @@ jobs:
         include:
           - {what: published-0.5.0, tag: 0.5.0}
           - {what: published-0.6.0, tag: 0.6.0}
+          - {what: published-0.7.0, tag: 0.7.0}
+          - {what: published-0.8.0, tag: 0.8.0}
+          - {what: published-0.9.0, tag: 0.9.0}
           - {what: published-0.9.1, tag: 0.9.1}
           - {what: published-nightly, tag: nightly}
           - {what: with-the-change, tag: nightly, run: "51974672944"}
