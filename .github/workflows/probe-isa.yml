@@ -1,0 +1,70 @@
+name: probe-isa
+# Fork-only probe. Starts each amd64 binary inside its image's own userland under qemu-user,
+# on an x86-64-v2 CPU model (Nehalem) twice, and on qemu's "max" model as the positive control.
+on:
+  push:
+    branches: [probe-isa]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  probe:
+    name: ${{ matrix.what }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {what: published-0.5.0, tag: 0.5.0}
+          - {what: published-0.6.0, tag: 0.6.0}
+          - {what: published-0.9.1, tag: 0.9.1}
+          - {what: published-nightly, tag: nightly}
+          - {what: with-the-change, tag: nightly, run: "51974672944"}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ matrix.tag }}
+      RUN: ${{ matrix.run }}
+    steps:
+      - name: Image rootfs and binary
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq qemu-user >/dev/null
+          qemu-x86_64 --version | head -1
+          cid=$(docker create --platform linux/amd64 floci/floci-oci:$TAG)
+          mkdir rootfs && docker export "$cid" | tar -x -C rootfs && docker rm "$cid" >/dev/null
+          docker image inspect floci/floci-oci:$TAG --format '{{index .RepoDigests 0}} created={{.Created}} rev={{index .Config.Labels "org.opencontainers.image.revision"}}'
+          ls -l rootfs/app
+          curl -fsSL https://raw.githubusercontent.com/floci-io/floci-gcp/main/.github/ci/check-isa-level.sh -o check-isa-level.sh
+          if [ -n "$RUN" ]; then
+            for i in $(seq 1 130); do
+              gh run download "$RUN" -R glaziermag/floci-oci -n native-amd64 -D fork 2>/dev/null && break
+              sleep 15
+            done
+            ls -l fork; rm -f rootfs/app/application; cp fork/* rootfs/app/; mv rootfs/app/*-runner rootfs/app/application; chmod 755 rootfs/app/application
+          fi
+          sha256sum rootfs/app/application
+      - name: ISA property and the check script
+        run: |
+          readelf --notes --wide rootfs/app/application | grep 'x86 ISA' || echo "(no x86 ISA property)"
+          readelf -p .comment rootfs/app/application | grep -i gcc || true
+          bash check-isa-level.sh rootfs/app/application && echo "check rc=0" || echo "check rc=$?"
+      - name: Start on emulated CPUs
+        run: |
+          set +e
+          start() { # cpu label
+            d=$(mktemp -d); r="$PWD/rootfs"; : > out.txt
+            FLOCI_OCI_STORAGE_PERSISTENT_PATH=$d FLOCI_STORAGE_PERSISTENT_PATH=$d qemu-x86_64 -cpu "$1" -L "$r" "$r/app/application" -Dquarkus.http.host=127.0.0.1 > out.txt 2>&1 &
+            p=$!; rc=running
+            for i in $(seq 1 240); do
+              if ! kill -0 $p 2>/dev/null; then wait $p; rc=$?; break; fi
+              grep -q 'Listening on' out.txt && break
+              sleep 0.5
+            done
+            code=$(curl -s -o /dev/null -m 20 -w '%{http_code}' http://127.0.0.1:4599/_floci/health 2>/dev/null)
+            echo "-- ${{ matrix.what }} $2 on -cpu $1: exit=$rc http=$code"
+            grep -m2 -E 'CPU ISA|Listening on' out.txt || head -n 8 out.txt
+            kill $p 2>/dev/null; wait $p 2>/dev/null; sleep 1
+          }
+          start Nehalem "attempt 1"
+          start Nehalem "attempt 2"
+          start max "control"
